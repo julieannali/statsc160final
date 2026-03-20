@@ -1,0 +1,395 @@
+---
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r, message = FALSE}
+library(dplyr)
+library(tidyr)
+library(data.table)
+```
+
+# data loading
+
+```{r}
+patients <- fread("C:/Users/julie/Downloads/Coursework/STATS C160/mimic/hosp/patients.csv.gz")
+admissions <- fread("C:/Users/julie/Downloads/Coursework/STATS C160/mimic/hosp/admissions.csv.gz")
+icustays <- fread("C:/Users/julie/Downloads/Coursework/STATS C160/mimic/icu/icustays.csv.gz")
+
+icu_data <- icustays |>
+  left_join(admissions, by = c("subject_id","hadm_id")) |>
+  left_join(patients, by = "subject_id")
+```
+
+```{r}
+# table(icu_data$hospital_expire_flag)
+
+icu_data <- icu_data |>
+  mutate(age = anchor_age, mortality = hospital_expire_flag)|>
+  select(
+    subject_id,
+    hadm_id,
+    stay_id,
+    age,
+    gender,
+    admission_type,
+    race,
+    mortality,
+    intime,
+    outtime,
+    los
+  )
+```
+
+
+```{r}
+# we want to calculate BMI 
+
+chartevents <- fread(
+  "C:/Users/julie/Downloads/Coursework/STATS C160/mimic/icu/chartevents.csv.gz",
+  select = c("stay_id","charttime","itemid","valuenum")
+)
+chartevents <- chartevents[
+  itemid %in% c(226512, 226531, 226707)
+]
+
+d_items <- fread("C:/Users/julie/Downloads/Coursework/STATS C160/mimic/icu/d_items.csv.gz")
+
+d_items |>
+  filter(grepl("height|weight", label, ignore.case = TRUE)) %>%
+  select(itemid, label)
+```
+
+# selecting cohort & generating data
+
+```{r}
+weight <- chartevents %>%
+  filter(itemid %in% c(226512, 226531), !is.na(valuenum)) %>%
+  arrange(stay_id, charttime) %>%
+  group_by(stay_id) %>%
+  summarise(
+    weight = first(valuenum),
+    weight_item = first(itemid),
+    .groups = "drop"
+  )
+
+weight <- weight %>%
+  mutate(
+    weight_kg = ifelse(weight_item == 226531, weight / 2.205, weight)
+  ) %>%
+  filter(weight_kg > 30 & weight_kg < 300)
+
+chartevents <- chartevents %>%
+  left_join(
+    icustays %>% select(stay_id, subject_id),
+    by = "stay_id"
+  )
+
+height <- chartevents %>%
+  filter(itemid == 226707, !is.na(valuenum)) %>%
+  arrange(subject_id, charttime) %>%
+  group_by(subject_id) %>%
+  summarise(height = first(valuenum), .groups = "drop")
+
+height <- height %>%
+  mutate(
+    height_cm = case_when(
+      height == 0 ~ NA_real_,      # remove invalid
+      height < 100 ~ height * 2.54, # inches → cm
+      TRUE ~ height                # already cm
+    )
+  )
+
+height <- height %>%
+  filter(height_cm > 120 & height_cm < 230)
+```
+
+
+```{r}
+icu_data <- icu_data %>%
+  left_join(
+    height %>% select(subject_id, height_cm),
+    by = "subject_id"
+  )
+
+icu_data <- icu_data %>%
+  left_join(
+    weight %>% select(stay_id, weight_kg),
+    by = "stay_id"
+  )
+
+icu_data <- icu_data %>%
+  mutate(
+    height_m = height_cm / 100,
+    bmi = weight_kg / (height_m^2)
+  )
+
+
+analysis_data <- icu_data %>%
+  filter(!is.na(bmi))
+
+nrow(analysis_data) # 44816
+
+# analysis_data$obese <- analysis_data$bmi >= 30 # binarize BMI
+```
+
+# impossible BMI values
+```{r}
+# we want to remove impossible bmi measures, likely due to erroneous notation 
+analysis_data <- analysis_data |> 
+  filter(bmi >= 10 & bmi <= 80)
+
+analysis_data$obese <- analysis_data$bmi >= 30 # binarize BMI
+```
+
+
+
+# DAG 
+
+```{r}
+library(dagitty)
+dag <- dagitty("
+dag {
+  obesity -> mortality
+  
+  age -> obesity
+  age -> mortality
+  
+  gender -> obesity
+  gender -> mortality
+  
+  admission_type -> mortality
+}
+")
+
+plot(dag)
+```
+
+
+
+does obesity paradox appear even before modeling? 
+
+```{r}
+analysis_data %>%
+  group_by(obese) %>%
+  summarise(mortality = mean(mortality))
+```
+
+
+
+# inspecting heterogeneity 
+
+fit causal forest to estimate heterogeneous effects 
+
+```{r}
+library(grf)
+
+X <- model.matrix(
+  ~ age + gender + admission_type,
+  data = analysis_data)[, -1]
+
+crf <- causal_forest(
+  X = X, 
+  Y = as.numeric(analysis_data$mortality),
+  W = as.numeric(analysis_data$obese)
+)
+
+analysis_data$cate <- predict(crf)$predictions
+```
+
+# TE Measure
+
+```{r}
+mean(analysis_data$cate) # ATE score
+```
+
+
+```{r}
+analysis_data %>%
+  group_by(obese) %>%
+  summarise(ett = mean(cate))
+```
+
+
+# ETT 
+
+age comparison 
+
+```{r}
+library(ggplot2)
+
+ggplot(analysis_data, aes(x = age, color = factor(obese))) +
+  stat_ecdf(linewidth = 1) +
+  theme_bw() +
+  scale_color_discrete(name="Obese", labels=c("No","Yes"))
+```
+
+sex comparison 
+
+```{r}
+analysis_data %>%
+  group_by(gender) %>%
+  summarise(
+    effect = mean(cate),
+    se = sd(cate)/sqrt(n())
+  ) %>%
+  ggplot(aes(gender, effect)) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(
+    ymin = effect - 1.96*se,
+    ymax = effect + 1.96*se
+  )) +
+  theme_bw()
+
+
+analysis_data %>%
+  ggplot(aes(x = cate, color = gender, fill = gender)) +
+  geom_density(alpha = 0.3) +
+  theme_bw() +
+  labs(
+    x = "Estimated Treatment Effect",
+    y = "Density"
+  )
+```
+
+```{r}
+analysis_data %>%
+  group_by(admission_type) %>%
+  summarise(
+    effect = mean(cate),
+    se = sd(cate)/sqrt(n()),
+    n = n()
+  ) %>%
+  ggplot(aes(reorder(admission_type, effect), effect)) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(
+    ymin = effect - 1.96*se,
+    ymax = effect + 1.96*se
+  )) +
+  coord_flip() +
+  theme_bw() +
+  labs(
+    x = "Admission Type",
+    y = "Estimated Treatment Effect",
+    title = "Estimated Effect of Obesity on Mortality by Admission Type"
+  )
+```
+
+
+# z-TE(s)
+
+
+```{r}
+age_te <- analysis_data %>%
+  group_by(age) %>%
+  summarise(
+    zte = mean(cate),
+    dev = sd(cate)/sqrt(n()),
+    cnt = n()
+  )
+
+ggplot(age_te %>% filter(cnt > 20),
+       aes(x = age, y = zte)) +
+  geom_point() +
+  geom_line() +
+  geom_ribbon(aes(ymin = zte - 1.96*dev,
+                  ymax = zte + 1.96*dev),
+              alpha = 0.3) +
+  theme_bw()
+```
+
+
+```{r}
+decile_heterogeneity <- function(var, data) {
+
+  data$dec <- cut(
+    data[[var]],
+    breaks = quantile(data[[var]], probs = seq(0,1,0.1), na.rm=TRUE),
+    include.lowest = TRUE
+  )
+
+  z_te <- data %>%
+    group_by(dec) %>%
+    summarise(
+      zte = mean(cate),
+      dev = sd(cate)/sqrt(n()),
+      cnt = n()
+    )
+
+  ggplot(z_te, aes(x = dec, y = zte)) +
+    geom_point() +
+    geom_line(group=1) +
+    geom_ribbon(aes(ymin = zte - 1.96*dev,
+                    ymax = zte + 1.96*dev),
+                alpha = 0.3) +
+    theme_bw()
+}
+```
+
+```{r}
+decile_heterogeneity("age", analysis_data)
+```
+
+
+```{r, message=FALSE}
+analysis_data <- analysis_data %>%
+  arrange(cate) %>%
+  mutate(rank = row_number()/n())
+
+ggplot(analysis_data, aes(x = rank, y = cate)) +
+  geom_point(alpha = 0.4) +
+  geom_smooth(method = "gam", color = "blue") +
+  theme_bw() +
+  labs(
+    x = "Ranked Patients (by Estimated Treatment Effect)",
+    y = "Estimated Treatment Effect",
+    title = "Heterogeneity in Estimated Effect of Obesity on Mortality"
+  )
+```
+
+
+# sensitivity analysis 
+
+```{r}
+analysis_data <- analysis_data %>%
+  mutate(overweight = bmi >= 25)
+
+cf_sensitivity <- causal_forest(
+  X = model.matrix(~ age + gender + admission_type, data = analysis_data)[,-1],
+  Y = analysis_data$mortality,
+  W = analysis_data$overweight
+)
+
+cate_new <- predict(cf_sensitivity)$predictions
+
+mean(cate_new)
+
+data.frame(
+  definition = c("BMI >= 30", "BMI >= 25"),
+  ATE = c(mean(analysis_data$cate), mean(cate_new))
+)
+```
+
+
+```{r}
+sens <- data.frame(
+  definition = c("BMI >= 30", "BMI >= 25"),
+  ate = c(mean(analysis_data$cate), mean(cate_new))
+)
+
+ggplot(sens, aes(definition, ate)) +
+  geom_point(size = 4) +
+  geom_line(aes(group = 1)) +
+  theme_bw() +
+  ylab("Estimated ATE")
+```
+
+
+
+
+
+
+
+
+
